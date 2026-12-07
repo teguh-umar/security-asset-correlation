@@ -1,0 +1,62 @@
+# PGN GLPI Plugin Suite: GLPI-aware copy of Semgrep's `php.lang.security.injection.echoed-request`.
+#
+# Taken from semgrep/semgrep-rules (php/lang/security/injection/echoed-request.yaml, Semgrep Rules
+# License v1.0). Sources, sink, severity and message are unchanged. The ONLY change is the sanitizer
+# list: GLPI 11's own escaper `htmlescape()` (and `Html::cleanInputText()`), plus numeric casts,
+# are recognised as safe. The CI template excludes the upstream rule and runs this one instead
+# (owner decision 2026-12-05, docs/ci/STATUS.md). Do not add sanitizers here without recording why.
+rules:
+- id: pgn-suite-echoed-request-glpi
+  mode: taint
+  message: >-
+    `Echo`ing user input risks cross-site scripting vulnerability.
+    Escape it with GLPI's `htmlescape()` (or `htmlspecialchars()`) when showing data to users.
+  languages: [php]
+  severity: ERROR
+  pattern-sources:
+  - pattern: $_REQUEST
+  - pattern: $_GET
+  - pattern: $_POST
+  pattern-sinks:
+  - pattern: echo $...VARS;
+  pattern-sanitizers:
+  # Upstream list (unchanged)
+  - pattern: htmlentities(...)
+  - pattern: htmlspecialchars(...)
+  - pattern: strip_tags(...)
+  - pattern: isset(...)
+  - pattern: empty(...)
+  - pattern: esc_html(...)
+  - pattern: esc_attr(...)
+  - pattern: wp_kses(...)
+  - pattern: e(...)
+  - pattern: twig_escape_filter(...)
+  - pattern: xss_clean(...)
+  - pattern: html_escape(...)
+  - pattern: Html::escape(...)
+  - pattern: Xss::filter(...)
+  - pattern: escapeHtml(...)
+  - pattern: escapeHtmlAttr(...)
+  # GLPI 11 escapers
+  - pattern: htmlescape(...)
+  - pattern: \htmlescape(...)
+  - pattern: Html::cleanInputText(...)
+  # Html::hidden() escapes name and value itself (Html::formatAttribute -> htmlescape, GLPI 11.0.13)
+  - pattern: Html::hidden(...)
+  # JSON is safe in any context only with JSON_HEX_TAG (no raw < or >); plain json_encode stays tainted
+  - pattern: json_encode($X, <... JSON_HEX_TAG ...>)
+  # Numeric casts: the result cannot carry markup
+  - pattern: (int) $X
+  - pattern: (float) $X
+  - pattern: intval(...)
+  - pattern: floatval(...)
+  metadata:
+    technology:
+    - php
+    - glpi
+    cwe:
+    - "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+    owasp:
+    - A03:2021 - Injection
+    category: security
+    upstream: php.lang.security.injection.echoed-request.echoed-request
