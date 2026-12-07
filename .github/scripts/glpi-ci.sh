@@ -76,9 +76,22 @@ cmd_package() {
   rm -rf "$dest"; mkdir -p "$dest"
   ( cd "$src" && tar --exclude=.git --exclude=.github --exclude=tests --exclude=node_modules \
       --exclude=vendor --exclude='graphify-out' -cf - . ) | ( cd "$dest" && tar -xf - )
-  if [ -f "$dest/composer.json" ]; then
+  # composer only when composer.json requires a package (not just php / ext-*): that is how the plugins'
+  # release zips are built. GLPI autoloads a plugin's src/ itself. composer.json validity is checked in
+  # hygiene / php-quality on HEAD; older release tags may carry an invalid one (owner decision 2026-12-07).
+  if [ -f "$dest/composer.json" ] && needs_composer "$dest/composer.json"; then
     ( cd "$dest" && composer install --no-dev --no-progress --prefer-dist --optimize-autoloader --no-interaction )
+  elif [ -f "$dest/composer.json" ]; then
+    echo "composer.json requires no package: composer install skipped"
   fi
+}
+
+# needs_composer <composer.json> : exit 0 when it requires a package other than php / ext-*
+needs_composer() {
+  php -r '$c = json_decode((string) file_get_contents($argv[1]), true);
+    $r = is_array($c) && is_array($c["require"] ?? null) ? $c["require"] : [];
+    foreach (array_keys($r) as $k) { if ($k !== "php" && strncmp($k, "ext-", 4) !== 0) { exit(0); } }
+    exit(1);' "$1"
 }
 
 # deploy <pkg_dir> <key> : ganti isi plugins/<key> di container dengan paket
