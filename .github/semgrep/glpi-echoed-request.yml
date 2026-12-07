@@ -45,6 +45,10 @@ rules:
   - pattern: Html::hidden(...)
   # JSON is safe in any context only with JSON_HEX_TAG (no raw < or >); plain json_encode stays tainted
   - pattern: json_encode($X, <... JSON_HEX_TAG ...>)
+  # GLPI's Twig renderer: autoescape is on, a template prints raw HTML only with an explicit |raw
+  # (owner decision 2026-12-07)
+  - pattern: TemplateRenderer::getInstance()->render(...)
+  - pattern: \Glpi\Application\View\TemplateRenderer::getInstance()->render(...)
   # Numeric casts: the result cannot carry markup
   - pattern: (int) $X
   - pattern: (float) $X
