@@ -1,0 +1,240 @@
+# PGN GLPI Plugin Suite: parime's common GLPI security rules, ADOPTION PHASE (report only).
+#
+# Verbatim copy of semgrep/glpi-plugin-security.yml from parime/glpi-plugin-security v1.15.1
+# (commit 498302ee2c21949e62b8605702b10e8be62f0b47, GPL-3.0-or-later). Nothing below this header is
+# changed. The CI template runs these rules in a separate, non-blocking step until every suite
+# plugin is clean (docs/ci/STATUS.md, "parime security v1.15.1"); then this folder moves into
+# .github/semgrep/ and the rules block like the others. Update only by copying a newer parime tag
+# verbatim and recording it in STATUS.md.
+#
+# Regles Semgrep propres aux plugins GLPI, en complement de `semgrep ci --config auto` (qui ne
+# connait pas la semantique des droits GLPI). Chaque regle encode une classe de defaut deja
+# relevee par la revue de securite de la marketplace GLPI : un droit global (Session::haveRight)
+# ne dit rien de l'entite d'un enregistrement, et une entite lue dans la requete doit toujours
+# etre confrontee a la session.
+#
+# Lancement local : docker run --rm -v "$PWD:/src" semgrep/semgrep semgrep scan --config .semgrep/ --error
+# Faux positif averé : `// nosemgrep: <id>` sur la ligne, avec un commentaire qui justifie.
+
+rules:
+  - id: glpi-access-decision-from-global-right
+    languages: [php]
+    severity: ERROR
+    message: >-
+      Decision d'acces prise sur le seul droit global ($V = Session::haveRight(...)) : ce droit ne
+      verifie pas l'entite de l'enregistrement charge. Utiliser $item->can($id, READ|UPDATE), qui
+      controle droit ET entite (CommonDBTM::canViewItem/canUpdateItem).
+    paths:
+      include: ["/front/*.php", "/ajax/*.php"]
+    patterns:
+      - pattern-inside: |
+          $V = Session::haveRight(...);
+          ...
+      - pattern-either:
+          - pattern: |
+              if (<... !$V ...>) { ... throw new $E(...); }
+          - pattern: |
+              if (<... !$V ...>) { ... Html::displayRightError(...); }
+
+  - id: glpi-request-entity-without-access-check
+    languages: [php]
+    severity: ERROR
+    message: >-
+      entities_id lu dans la requete sans Session::haveAccessToEntity() : n'importe quelle entite
+      de l'instance peut etre visee en changeant la valeur envoyee.
+    paths:
+      include: ["/front/*.php", "/ajax/*.php"]
+    patterns:
+      - pattern-either:
+          - pattern: $X = (int) ($_POST['entities_id'] ?? $D);
+          - pattern: $X = (int) ($_GET['entities_id'] ?? $D);
+          - pattern: $X = (int) ($_REQUEST['entities_id'] ?? $D);
+          - pattern: $X = (int) $_POST['entities_id'];
+          - pattern: $X = (int) $_GET['entities_id'];
+      - pattern-not-inside: |
+          $X = $Y;
+          ...
+          if (<... Session::haveAccessToEntity($X) ...>) { ... }
+
+  - id: glpi-request-entity-in-array
+    languages: [php]
+    severity: ERROR
+    message: >-
+      entities_id passe directement depuis la requete : le valider d'abord avec
+      Session::haveAccessToEntity() dans une variable.
+    paths:
+      include: ["/front/*.php", "/ajax/*.php"]
+    pattern-either:
+      - pattern: "[..., 'entities_id' => <... $_POST['entities_id'] ...>, ...]"
+      - pattern: "[..., 'entities_id' => <... $_GET['entities_id'] ...>, ...]"
+      - pattern: "[..., 'entities_id' => <... $_REQUEST['entities_id'] ...>, ...]"
+
+  - id: glpi-twig-raw-output
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      `|raw` desactive l'echappement Twig. Autorise seulement apres json_encode (dans un <script>),
+      e('js'), ou sur une variable *_html / *_dropdown produite par le coeur GLPI. Tout autre
+      contenu doit etre purifie en PHP (RichText::getSafeHtml) et la variable nommee *_safe_html.
+    paths:
+      include: ["/templates/**/*.twig"]
+    patterns:
+      - pattern-regex: '\{\{[^}]*\|\s*raw[^}]*\}\}'
+      - pattern-not-regex: '\{\{[^}]*\|\s*json_encode\s*\|\s*raw[^}]*\}\}'
+      - pattern-not-regex: '\{\{\s*\w+_(html|dropdown)\s*\|\s*raw\s*\}\}'
+
+  # Remplace glpi-csv-cell-from-user-input (avertissement limité à quelques clés « comment »,
+  # « name »…) : toutes les cellules d'un export passent par le neutraliseur du plugin.
+  - id: glpi-csv-cell-not-neutralized
+    languages: [php]
+    severity: ERROR
+    message: >-
+      Ligne CSV écrite sans neutralisation : une cellule qui commence par = + - @, une tabulation
+      ou un retour chariot est interprétée comme formule par le tableur (injection de formule,
+      OWASP). Passer TOUTE la ligne, en-têtes compris, par le neutraliseur du plugin, appelé
+      directement dans l'argument : fputcsv($fh, Csv::neutralizeRow($row), ';'). Le nom de la
+      fonction ou de la méthode doit contenir « neutralize » (ou « neutralise »).
+    paths:
+      exclude: ["/tests/**", "*Test.php"]
+    patterns:
+      - pattern-either:
+          - pattern: fputcsv($F, $ROW, ...)
+          - pattern: $FILE->fputcsv($ROW, ...)
+      - metavariable-regex:
+          metavariable: $ROW
+          regex: '(?si)^(?!.*neutrali[sz]e\w*(?:\s*\(|[''"]))'
+
+  # Constat d'audit interne (GRC, 2026-12) : GLPI 11 applique la liste d'adresses autorisées de
+  # l'administrateur (GLPI_SERVERSIDE_URL_ALLOWLIST, Toolbox::isUrlSafe()) à ses webhooks, flux RSS
+  # et calendriers externes ; un connecteur de plugin qui ne la consulte pas la contourne. Portée :
+  # une classe (de sa déclaration à la suivante) ou, hors classe, le début du fichier.
+  - id: glpi-outgoing-http-without-url-allowlist
+    languages: [php]
+    severity: ERROR
+    message: >-
+      Appel HTTP sortant (Guzzle, Glpi\Toolbox\HttpClient, cURL) dans une classe ou un fichier qui
+      n'appelle jamais Toolbox::isUrlSafe() : la liste d'adresses autorisées côté serveur
+      (GLPI_SERVERSIDE_URL_ALLOWLIST) est contournée. Refuser l'adresse, et chaque cible de
+      redirection, quand method_exists(\Toolbox::class, 'isUrlSafe') et que Toolbox::isUrlSafe()
+      refuse la copie de l'adresse sans port ni identifiants (protocole et hôte contrôlés ; GLPI 12
+      n'a plus cette méthode, son HttpClient applique sa propre politique), en plus de la
+      protection des réseaux privés, dans la même classe que l'appel.
+    paths:
+      exclude: ["/tests/**", "*Test.php"]
+    # Motifs PHP structurels : un appel cité dans un commentaire ou une chaîne ne compte pas (#68).
+    # « new Client( » n'est retenu que si Client peut être Guzzle : nom écrit en entier, alias de
+    # GuzzleHttp\Client, ou nom court que le fichier n'importe pas d'une autre classe.
+    patterns:
+      - pattern-either:
+          - pattern: Toolbox::getGuzzleClient(...)
+          - pattern: \Toolbox::getGuzzleClient(...)
+          - pattern: Toolbox::callCurl(...)
+          - pattern: \Toolbox::callCurl(...)
+          - pattern: curl_init(...)
+          - pattern: \curl_init(...)
+          - pattern: curl_multi_init(...)
+          - pattern: \curl_multi_init(...)
+          - pattern: new GuzzleHttp\Client(...)
+          - pattern: new \GuzzleHttp\Client(...)
+          - pattern: new HttpClient(...)
+          - pattern: new Glpi\Toolbox\HttpClient(...)
+          - pattern: new \Glpi\Toolbox\HttpClient(...)
+          - patterns:
+              - pattern-inside: |
+                  use GuzzleHttp\Client as $ALIAS;
+                  ...
+              - pattern: new $ALIAS(...)
+          - patterns:
+              - pattern: new Client(...)
+              # Client importé d'une autre classe (« use Autre\Client; », « use X as Client; ») :
+              # appels suivant l'import écartés.
+              - pattern-not-regex: '(?smi)^[ \t]*use[ \t]+(?!\\?GuzzleHttp\\Client[ \t]*;)(?:[\w\\]*\\)?Client[ \t]*;.*'
+              - pattern-not-regex: '(?smi)^[ \t]*use[ \t]+(?!\\?GuzzleHttp\\Client[ \t])[\w\\]+[ \t]+as[ \t]+Client[ \t]*;.*'
+      # Portée sûre : une classe (de sa déclaration à la suivante) ou le début du fichier jusqu'à la
+      # première classe, qui appelle Toolbox::isUrlSafe( sur une ligne de code (pas un commentaire).
+      - pattern-not-regex: '(?sm)(?:\A|^[ \t]*(?:(?:final|abstract|readonly)[ \t]+)*class[ \t]+\w+)(?:(?!^[ \t]*(?:(?:final|abstract|readonly)[ \t]+)*class[ \t]+\w).)*?^(?![ \t]*(?:\*|//|#|/\*))(?:(?!//)[^\n])*?Toolbox::isUrlSafe\s*\((?:(?!^[ \t]*(?:(?:final|abstract|readonly)[ \t]+)*class[ \t]+\w).)*'
+
+  # --- Revue de sécurité de la marketplace, grcmanager 2.11.0 (parime/glpi-iso27001-management#280) ---
+
+  - id: glpi-generated-document-recursive
+    languages: [php]
+    severity: ERROR
+    message: >-
+      Document généré créé récursif : il devient lisible par tout détenteur du droit Documents des
+      sous-entités, sans aucun droit sur l'objet dont il provient. Le créer non récursif, dans
+      l'entité de son objet source, et ne le lier qu'à cet objet (jamais à un objet global, sans
+      entité : Document::canViewFileFromItem() ignore l'entité du document).
+    pattern-either:
+      - pattern: "[..., 'is_recursive' => 1, ..., '_filename' => $F, ...]"
+      - pattern: "[..., '_filename' => $F, ..., 'is_recursive' => 1, ...]"
+
+  - id: glpi-notification-target-core-id
+    languages: [php]
+    severity: ERROR
+    message: >-
+      Cible de notification du plugin dans la plage des identifiants du cœur (1 =
+      administrateur global, 2 = technicien attribué, 6 = utilisateur de l'élément…) : GLPI la
+      traite comme la cible du cœur et n'appelle jamais addSpecificTargets(). Utiliser un
+      identifiant ≥ 1000.
+    patterns:
+      - pattern-inside: |
+          class $C extends NotificationTarget { ... }
+      - pattern: const $NAME = $N;
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: (?i).*TARGET.*
+      - metavariable-comparison:
+          metavariable: $N
+          comparison: $N < 1000
+
+  - id: glpi-or-die
+    languages: [php]
+    severity: ERROR
+    message: >-
+      « or die() » coupe l'installation au milieu (tables partielles) et affiche l'erreur SQL brute
+      à l'administrateur. En GLPI 11, $DB->doQuery() lève déjà une exception : l'appeler seul.
+    # Motif textuel : Semgrep n'analyse pas die(...) comme une expression dans un motif PHP. Un appel
+    # doit précéder (« ...) or die(») : un commentaire qui cite la tournure ne compte pas.
+    pattern-regex: '(?i)\)\s*(\bor\b|\|\|)\s*(die|exit)\s*\('
+
+  - id: glpi-session-message-unescaped-input
+    languages: [php]
+    severity: ERROR
+    message: >-
+      Saisie de l'utilisateur insérée sans échappement dans un message de session : GLPI 11 affiche
+      ces messages avec |raw. Entourer la valeur de htmlescape().
+    patterns:
+      - pattern-either:
+          - pattern: Session::addMessageAfterRedirect(sprintf($FMT, ..., $IN[$K], ...), ...)
+          - pattern: Session::addMessageAfterRedirect($S . $IN[$K] . $T, ...)
+          - pattern: Session::addMessageAfterRedirect($S . $IN[$K], ...)
+      - metavariable-regex:
+          metavariable: $IN
+          regex: ^\$(input|_POST|_GET|_REQUEST)$
+
+  - id: glpi-visibility-from-canviewitem-only
+    languages: [php]
+    severity: WARNING
+    message: >-
+      canViewItem() seul ne contrôle que l'entité : pour un objet sans entité (registre du plugin)
+      il vaut toujours vrai, et il ne vérifie pas le droit de lecture du type. Pour décider de
+      nommer ou d'afficher un élément, utiliser $item->can($id, READ) (droit du type ET élément).
+    pattern-either:
+      - pattern: $I->getFromDB($ID) && $I->canViewItem()
+      - pattern: "!$I->getFromDB($ID) || !$I->canViewItem()"
+
+  - id: glpi-unconditional-vendor-autoload
+    languages: [php]
+    severity: ERROR
+    message: >-
+      vendor/autoload.php chargé sans condition : une archive ou un clone sans vendor/ provoque une
+      erreur fatale sur chaque page de GLPI. Le charger seulement s'il est lisible
+      (is_readable()) et refuser l'installation dans check_prerequisites() avec un message
+      (« composer install --no-dev »).
+    patterns:
+      - pattern-either:
+          - pattern: require_once __DIR__ . '/vendor/autoload.php';
+          - pattern: require __DIR__ . '/vendor/autoload.php';
+          - pattern: include_once __DIR__ . '/vendor/autoload.php';
+      - pattern-not-inside: |
+          if (...) { ... }

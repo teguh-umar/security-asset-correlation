@@ -13,7 +13,9 @@
 #   detect             -> key, versi, fitur repo (composer, tests, phpstan, tag sebelumnya)
 #   repo-hygiene       -> setup.php konsisten, CHANGELOG, file wajib, tidak ada rahasia/ vendor
 #   php-quality        -> php -l (PHP 8.2 & 8.4), composer validate, PHPStan/PHPCS jika ada config
-#   sast               -> Semgrep OSS (p/php + p/secrets + .semgrep/ lokal), gagal di severity ERROR
+#   sast               -> Semgrep OSS (p/php + p/secrets + .semgrep/ lokal), gagal di severity ERROR;
+#                         plus rule GLPI parime v1.15.1 (.github/semgrep-adopt/, fase adopsi: laporan saja)
+#   security-extra     -> entry point memeriksa hak akses + Gitleaks (fase adopsi: laporan saja)
 #   tests              -> tests/run_all.php, atau setiap tests/*_test.php
 #   glpi-install       -> MariaDB + GLPI 11 asli di Docker: install -> activate -> deactivate
 #                         -> uninstall -> install ulang; gagal jika php-errors.log menyebut plugin
@@ -221,6 +223,70 @@ jobs:
         run: |
           semgrep scan --config p/php --severity WARNING --metrics=off \
             --exclude vendor --exclude node_modules --exclude tests "$PLUGIN_DIR" || true
+      # Rule keamanan GLPI dari parime/glpi-plugin-security v1.15.1 (salinan apa adanya di
+      # .github/semgrep-adopt/). FASE ADOPSI: temuan tampil sebagai langkah gagal (kuning), job tetap
+      # lulus. Setelah semua plugin bersih, folder ini pindah ke .github/semgrep/ dan ikut blocking.
+      - name: Semgrep (rule GLPI parime v1.15.1, fase adopsi, laporan saja)
+        if: hashFiles('.github/semgrep-adopt/*.yml') != ''
+        continue-on-error: true
+        run: |
+          semgrep scan --config .github/semgrep-adopt/ --error --metrics=off \
+            --exclude vendor --exclude node_modules --exclude tests "$PLUGIN_DIR"
+
+  security-extra:
+    name: Entry points and secrets (adoption phase)
+    needs: detect
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (SHA pinned)
+        with:
+          fetch-depth: 0
+      # Pola parime check-entrypoints-auth.sh (v1.15.1): setiap front/*.php dan ajax/*.php memanggil
+      # pemeriksaan hak GLPI, atau tercatat dengan alasannya di
+      # .github/security-entrypoints-allowlist.txt ("front/x.php : alasan"). FASE ADOPSI: laporan saja.
+      - name: Setiap entry point memeriksa hak akses
+        continue-on-error: true
+        run: |
+          cd "$PLUGIN_DIR"
+          allow="$GITHUB_WORKSPACE/.github/security-entrypoints-allowlist.txt"
+          status=0
+          for f in front/*.php ajax/*.php; do
+            [ -f "$f" ] || continue
+            if grep -qE 'Session::check(Right|RightsOr|SeveralRightsOr|LoginUser|CentralAccess|HelpdeskAccess)\(|->check\(' "$f"; then
+              continue
+            fi
+            if [ -f "$allow" ] && grep -qE "^${f}[[:space:]]*:[[:space:]]*[^[:space:]]" "$allow"; then
+              echo "exception: $(grep -E "^${f}[[:space:]]*:" "$allow")"
+              continue
+            fi
+            echo "::error file=$PLUGIN_DIR/$f::entry point tanpa Session::checkRight/checkLoginUser/->check() dan tanpa alasan di .github/security-entrypoints-allowlist.txt"
+            status=1
+          done
+          exit $status
+      # Gitleaks 8.30.1, image dipin dengan digest (sama dengan parime v1.15.1): file saat ini, plus
+      # setiap commit pull request (rahasia yang ditambah lalu dihapus tetap ada di histori).
+      # Output --redact: nilai rahasia tidak pernah tampil di log. FASE ADOPSI: laporan saja.
+      - name: Tidak ada rahasia (Gitleaks)
+        continue-on-error: true
+        env:
+          IMAGE: zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
+        run: |
+          # Pengecualian beralasan: .gitleaksignore di root repo (satu Fingerprint per baris, dengan
+          # komentar "# alasan" di atasnya). Dibaca Gitleaks sendiri.
+          run() {
+            docker run --rm -v "$GITHUB_WORKSPACE:/repo" -w /repo "$IMAGE" \
+              "$@" --no-banner --redact --verbose --exit-code 1
+          }
+          status=0
+          echo "== File saat ini ($PLUGIN_DIR)"
+          run dir "$PLUGIN_DIR" || status=1
+          if [ -n "$RANGE" ]; then
+            echo "== Commit $RANGE"
+            git config --global --add safe.directory "$GITHUB_WORKSPACE"
+            run git . --log-opts="$RANGE" || status=1
+          fi
+          exit $status
 
   tests:
     name: Tests (standalone)
